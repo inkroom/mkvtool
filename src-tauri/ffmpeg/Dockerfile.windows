@@ -1,0 +1,118 @@
+FROM rust:1.95-bookworm AS build
+
+ARG FFMPEG_REF=n8.1.2
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        clang \
+        git \
+        lld \
+        llvm \
+        make \
+        nasm \
+        python3 \
+        xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+# xwin downloads and lays out the Microsoft VC runtime and Windows SDK after explicit license
+# acceptance. clang-cl therefore targets the real `x86_64-pc-windows-msvc` ABI instead of emitting
+# MinGW objects that merely happen to use the COFF container format.
+RUN cargo install xwin --locked \
+    && xwin --accept-license splat \
+        --use-winsysroot-style \
+        --preserve-ms-arch-notation \
+        --output /opt/xwin
+
+# Debian does not ship a clang-cl alias. Select its CL driver explicitly.
+# LLVM 14's linker needs explicit library paths; /winsysroot is a compiler option.
+RUN mkdir -p /opt/msvc-tools \
+    && printf '%s\n' \
+        '#!/bin/sh' \
+        'exec clang --driver-mode=cl --target=x86_64-pc-windows-msvc /MD /winsysroot /opt/xwin "$@"' \
+        > /opt/msvc-tools/cl \
+    && { printf '%s\n' '#!/bin/sh'; \
+         printf '%s' 'exec lld-link'; \
+         find /opt/xwin -name msvcrt.lib -o -name ucrt.lib -o -name kernel32.lib \
+             | while IFS= read -r file; do printf ' /libpath:"%s"' "$(dirname "$file")"; done; \
+         printf ' %s\n' '"$@"'; \
+       } > /opt/msvc-tools/link \
+    && chmod 755 /opt/msvc-tools/cl /opt/msvc-tools/link
+
+ENV PATH="/opt/msvc-tools:/usr/lib/llvm-14/bin:${PATH}"
+
+WORKDIR /src
+
+RUN git clone --depth 1 --branch "${FFMPEG_REF}" \
+        https://github.com/FFmpeg/FFmpeg.git ffmpeg
+
+WORKDIR /src/ffmpeg
+
+# FFmpeg's MSVC toolchain mode uses cl/link command-line conventions. The wrappers above map
+# those commands to LLVM while compiling against Microsoft's headers and libraries from xwin.
+# llvm-ar accepts FFmpeg's rc flags and creates COFF archives readable by MSVC and llvm-lib.
+RUN ./configure \
+        --prefix=/opt/ffmpeg \
+        --enable-cross-compile \
+        --arch=x86_64 \
+        --target-os=win64 \
+        --toolchain=msvc \
+        --cc=cl \
+        --ld=link \
+        --ar=llvm-ar \
+        --nm=llvm-nm \
+        --strip=llvm-strip \
+        --pkg-config=false \
+        --enable-static \
+        --disable-shared \
+        --extra-cflags=-D_WIN32_WINNT=0x0A00 \
+        --disable-everything \
+        --disable-programs \
+        --enable-ffmpeg \
+        --enable-ffprobe \
+        --disable-avdevice \
+        --enable-avfilter \
+        --disable-swresample \
+        --disable-swscale \
+        --disable-doc \
+        --disable-debug \
+        --enable-w32threads \
+        --enable-network \
+        --enable-protocol=file,pipe,http,tcp \
+        --enable-demuxer=matroska,ass,srt \
+        --enable-muxer=matroska,ass,srt \
+        --enable-decoder=h264,aac,ass,ssa,subrip \
+        --enable-encoder=ass,ssa,subrip \
+    || { tail -n 100 ffbuild/config.log; exit 1; }
+
+RUN make -j"$(nproc)" \
+    && make install
+
+# Fail inside the image if a future FFmpeg/toolchain update stops producing the artifacts required
+# by ffmpeg-next and by the bundled sidecars.
+RUN set -eux; \
+    test -s /opt/ffmpeg/bin/ffmpeg.exe; \
+    test -s /opt/ffmpeg/bin/ffprobe.exe; \
+    test -f /opt/ffmpeg/include/libavcodec/avcodec.h; \
+    test -s /opt/ffmpeg/lib/avcodec.lib; \
+    test -s /opt/ffmpeg/lib/avfilter.lib; \
+    test -s /opt/ffmpeg/lib/avformat.lib; \
+    test -s /opt/ffmpeg/lib/avutil.lib; \
+    for program in ffmpeg ffprobe; do \
+        llvm-readobj --file-headers "/opt/ffmpeg/bin/$program.exe" > /tmp/pe-headers; \
+        grep -q 'Format: COFF-x86-64' /tmp/pe-headers; \
+        llvm-readobj --coff-imports "/opt/ffmpeg/bin/$program.exe" > /tmp/pe-imports; \
+        if grep -Eiq 'Name: (av(codec|filter|format|util)|sw(resample|scale))-[0-9]+\.dll|Name: libgcc|Name: libwinpthread' /tmp/pe-imports; then \
+            cat /tmp/pe-imports; exit 1; \
+        fi; \
+    done; \
+    for component in avcodec avfilter avformat avutil; do \
+        llvm-lib /list "/opt/ffmpeg/lib/$component.lib" > /tmp/archive-members; \
+        test -s /tmp/archive-members; \
+        llvm-readobj --file-headers "/opt/ffmpeg/lib/$component.lib" > /tmp/coff-headers; \
+        grep -q 'Format: COFF-x86-64' /tmp/coff-headers; \
+    done
+
+FROM scratch AS export
+
+COPY --from=build /opt/ffmpeg/ /

@@ -1,37 +1,71 @@
 #!/bin/sh
 set -eu
-FFMPEG_ARCH="win64"
+
+# 在 Linux Docker 中交叉构建 Windows x64 FFmpeg。clang-cl 使用 Microsoft CRT/SDK，
+# llvm-ar 将原生 COFF 对象归档为 MSVC `.lib`，可供 `x86_64-pc-windows-msvc` 静态链接 FFmpeg。
+target=x86_64-pc-windows-msvc
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 src_tauri_dir=$(CDPATH= cd -- "$script_dir/.." && pwd)
+workspace_dir=$(CDPATH= cd -- "$src_tauri_dir/.." && pwd)
+output_dir=${FFMPEG_DIR:-"$workspace_dir/ffmpeg-Windows"}
+ffmpeg_ref=${FFMPEG_REF:-n8.1.2}
 
-FFMPEG_REF="8.1"
-# 修改构建参数
-FF_CONFIGURE="--toolchain=msvc --enable-static --disable-shared  --disable-everything --disable-programs --enable-ffmpeg --enable-ffprobe --disable-avdevice --enable-avfilter --disable-swresample --disable-swscale  --disable-network --disable-doc --disable-debug --enable-protocol=file,pipe --enable-demuxer=matroska,ass,srt --enable-muxer=matroska,ass,srt --enable-decoder=h264,aac,ass,ssa,subrip --enable-encoder=ass,ssa,subrip"
-cat <<EOF > Dockerfile.tmp
-    FROM ghcr.io/btbn/ffmpeg-builds/$FFMPEG_ARCH-lgpl-$FFMPEG_REF
-    ENV FF_CONFIGURE="$FF_CONFIGURE"
-EOF
-curr=$(pwd)
-cleanup(){
-	rm -rf Dockerfile.tmp
-	cd "$curr/FFmpeg-Builds"
-	git checkout build.sh
-	
+case "$output_dir" in
+    /*) ;;
+    *) output_dir="$(pwd)/$output_dir" ;;
+esac
+
+if ! command -v docker >/dev/null 2>&1; then
+    echo "错误：未找到 docker，无法构建 Windows FFmpeg。" >&2
+    exit 1
+fi
+if ! docker buildx version >/dev/null 2>&1; then
+    echo "错误：Docker Buildx 不可用。" >&2
+    exit 1
+fi
+
+temporary_output=$(mktemp -d "${TMPDIR:-/tmp}/mkvtool-ffmpeg-windows.XXXXXX")
+cleanup() {
+    rm -rf "$temporary_output"
 }
-trap cleanup EXIT
-docker build . -t ghcr.io/btbn/ffmpeg-builds/$FFMPEG_ARCH-lgpl-$FFMPEG_REF -f Dockerfile.tmp
+trap cleanup EXIT HUP INT TERM
 
+docker buildx build \
+    --progress=plain \
+    --platform=linux/amd64 \
+    --build-arg "FFMPEG_REF=$ffmpeg_ref" \
+    --file "$script_dir/Dockerfile.windows" \
+    --output="type=local,dest=$temporary_output" \
+    "$script_dir"
 
-ls FFmpeg-Builds || git clone https://github.com/BtbN/FFmpeg-Builds
-cd FFmpeg-Builds
-sed -i 's@rm -rf ffbuild@# rm -rf ffbuild@' build.sh
-unset GITHUB_REPOSITORY
-./build.sh $FFMPEG_ARCH lgpl $FFMPEG_REF
-tree ffbuild/prefix
-cp -r ffbuild/prefix "$src_tauri_dir/../ffmpeg-Windows"
-ls "$src_tauri_dir/../ffmpeg-Windows"
-mkdir -p "src_tauri_dir/binaries"
-install -m 755 "$src_tauri_dir/../ffmpeg-Windows/bin/ffmpeg.exe" "$src_tauri_dir/binaries/ffm-x86_64-pc-windows-msvc.exe"
-install -m 755 "$src_tauri_dir/../ffmpeg-Windows/bin/ffprobe.exe" "$src_tauri_dir/binaries/ffp-x86_64-pc-windows-msvc.exe"
-install -m 755 "$src_tauri_dir/../ffmpeg-Windows/bin/ffmpeg.exe" "$src_tauri_dir/binaries/ffm-x86_64-pc-windows-gnu.exe"
-install -m 755 "$src_tauri_dir/../ffmpeg-Windows/bin/ffprobe.exe" "$src_tauri_dir/binaries/ffp-x86_64-pc-windows-gnu.exe"
+# 先验证临时导出，避免失败构建污染已有的 FFMPEG_DIR。
+for file in \
+    bin/ffmpeg.exe \
+    bin/ffprobe.exe \
+    include/libavcodec/avcodec.h \
+    lib/avcodec.lib \
+    lib/avfilter.lib \
+    lib/avformat.lib \
+    lib/avutil.lib
+do
+    if [ ! -s "$temporary_output/$file" ]; then
+        echo "错误：Docker 构建缺少产物 $file。" >&2
+        exit 1
+    fi
+done
+
+mkdir -p "$output_dir"
+cp -R "$temporary_output/." "$output_dir/"
+
+# Tauri/build.rs 使用按 Rust target 命名的 sidecar。这里只生成 MSVC 版本，不能把该
+# UCRT/COFF 构建错误标记为 windows-gnu 版本。
+mkdir -p "$src_tauri_dir/binaries"
+install -m 755 \
+    "$output_dir/bin/ffmpeg.exe" \
+    "$src_tauri_dir/binaries/ffm-$target.exe"
+install -m 755 \
+    "$output_dir/bin/ffprobe.exe" \
+    "$src_tauri_dir/binaries/ffp-$target.exe"
+
+echo "Windows FFmpeg 构建完成：$output_dir"
+echo "Rust MSVC 构建时请设置：FFMPEG_DIR=$output_dir"
