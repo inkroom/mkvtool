@@ -122,6 +122,12 @@ async fn pick_output_file(app: tauri::AppHandle, suggested_name: String) -> Opti
 }
 
 fn main() {
+    mkv_lib::install_crash_logger(
+        "mkv",
+        BUILD_PACKAGE_VERSION,
+        BUILD_GIT_HASH,
+        BUILD_RUST_VERSION,
+    );
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
     if !arguments.is_empty() {
         match mkv_lib::run_command_line(arguments) {

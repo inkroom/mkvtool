@@ -47,6 +47,7 @@ ffmpeg-next = { version = "8.1.0", default-features = false, features = ["codec"
 allsorts = { version = "0.16.1" }
 encoding_rs = "0.8.35"
 flate2 = "1.1"
+crash-handler = "0.8.1"
 [dev-dependencies]
 ureq = "2.12"
 
@@ -55,5 +56,5 @@ ureq = "2.12"
 codegen-units = 1
 lto = true
 opt-level = 3
-panic = "abort"
-strip = true
+panic = "unwind"
+strip = "debuginfo"

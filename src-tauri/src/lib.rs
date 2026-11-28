@@ -1,8 +1,9 @@
 use flate2::read::ZlibDecoder;
 use serde::Serialize;
 use std::{
+    backtrace::Backtrace,
     collections::{HashMap, HashSet},
-    fs,
+    fs::{self, OpenOptions},
     path::{Path, PathBuf},
 };
 use std::{
@@ -10,11 +11,251 @@ use std::{
     net::TcpListener,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+static CRASH_LOGGER_INSTALLED: OnceLock<()> = OnceLock::new();
+static WRITING_CRASH_LOG: AtomicBool = AtomicBool::new(false);
+static PANIC_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+/// 安装进程级 panic hook，在 Rust panic 导致程序退出前同步保存崩溃信息。
+///
+/// release 使用 unwind 以保留完整的 panic 处理路径；无论 panic 策略如何，这里都不依赖
+/// 异步日志线程，并在返回前调用 `sync_all`，避免闪退时日志还留在缓存中。
+pub fn install_crash_logger(
+    application_name: &'static str,
+    version: &'static str,
+    git_hash: &'static str,
+    rust_version: &'static str,
+) {
+    CRASH_LOGGER_INSTALLED.get_or_init(|| {
+        install_native_crash_logger(application_name, version, git_hash, rust_version);
+
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |panic_info| {
+            PANIC_IN_PROGRESS.store(true, Ordering::SeqCst);
+            // 防止写日志过程本身发生 panic 后递归进入 hook，也避免多个崩溃线程争用文件。
+            if !WRITING_CRASH_LOG.swap(true, Ordering::SeqCst) {
+                if let Some(path) = write_crash_log(
+                    panic_info,
+                    application_name,
+                    version,
+                    git_hash,
+                    rust_version,
+                ) {
+                    eprintln!("程序发生崩溃，日志已写入：{}", path.display());
+                }
+                // 调试模式下 panic 可能被运行时捕获；释放标记后，后续独立 panic 仍会有日志。
+                WRITING_CRASH_LOG.store(false, Ordering::SeqCst);
+            }
+            default_hook(panic_info);
+            // unwind 模式下 panic 可能被上层捕获，不能永久屏蔽之后发生的原生崩溃。
+            PANIC_IN_PROGRESS.store(false, Ordering::SeqCst);
+        }));
+    });
+}
+
+fn install_native_crash_logger(
+    application_name: &'static str,
+    version: &'static str,
+    git_hash: &'static str,
+    rust_version: &'static str,
+) {
+    // 原生崩溃可能来自 FFmpeg FFI、访问冲突或致命信号，不会进入 Rust panic hook。
+    // crash-handler 在 Linux/Windows/macOS 分别安装信号、SEH 和 Mach exception 处理器。
+    let event = unsafe {
+        crash_handler::make_crash_event(move |context| {
+            // panic 最终可能通过 SIGABRT 结束；详细 panic 日志已经写过，不再生成重复报告。
+            if !PANIC_IN_PROGRESS.load(Ordering::SeqCst)
+                && !WRITING_CRASH_LOG.swap(true, Ordering::SeqCst)
+            {
+                let _ = write_native_crash_log(
+                    context,
+                    application_name,
+                    version,
+                    git_hash,
+                    rust_version,
+                );
+            }
+
+            // 不吞掉原生异常，让系统继续执行原来的终止和 core dump/minidump 策略。
+            crash_handler::CrashEventResult::Handled(false)
+        })
+    };
+
+    match crash_handler::CrashHandler::attach(event) {
+        Ok(handler) => {
+            // CrashHandler 的 Drop 会卸载处理器；进程级处理器需要存活到进程退出。
+            Box::leak(Box::new(handler));
+        }
+        Err(error) => eprintln!("无法安装原生崩溃日志处理器：{error}"),
+    }
+}
+
+fn crash_log_directory() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(base).join("mkv").join("crash-logs");
+    }
+
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join("Library").join("Logs").join("mkv");
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(base) = std::env::var_os("XDG_STATE_HOME") {
+            return PathBuf::from(base).join("mkv").join("crash-logs");
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("state")
+                .join("mkv")
+                .join("crash-logs");
+        }
+    }
+
+    std::env::temp_dir().join("mkv").join("crash-logs")
+}
+
+fn write_crash_log(
+    panic_info: &std::panic::PanicHookInfo<'_>,
+    application_name: &str,
+    version: &str,
+    git_hash: &str,
+    rust_version: &str,
+) -> Option<PathBuf> {
+    let directory = crash_log_directory();
+    fs::create_dir_all(&directory).ok()?;
+
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let path = directory.join(format!(
+        "crash-{}-{}-{}.log",
+        elapsed.as_secs(),
+        std::process::id(),
+        elapsed.subsec_nanos()
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .ok()?;
+
+    let message = panic_info
+        .payload()
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| {
+            panic_info
+                .payload()
+                .downcast_ref::<String>()
+                .map(String::as_str)
+        })
+        .unwrap_or("<非字符串 panic payload>");
+    let location = panic_info
+        .location()
+        .map(|value| format!("{}:{}:{}", value.file(), value.line(), value.column()))
+        .unwrap_or_else(|| "<未知>".to_string());
+    let thread = thread::current();
+    let thread_name = thread.name().unwrap_or("<未命名>");
+    let executable = std::env::current_exe()
+        .map(|value| value.display().to_string())
+        .unwrap_or_else(|error| format!("<无法获取：{error}>"));
+    let working_directory = std::env::current_dir()
+        .map(|value| value.display().to_string())
+        .unwrap_or_else(|error| format!("<无法获取：{error}>"));
+    let backtrace = Backtrace::force_capture();
+
+    // 一次完成文本写入并强制落盘，确保 abort/闪退前尽可能留下可诊断信息。
+    writeln!(
+        file,
+        "MKVTool crash report\n\
+         application: {application_name}\n\
+         version: {version}\n\
+         git: {git_hash}\n\
+         rust: {rust_version}\n\
+         timestamp_unix: {}.{:09}\n\
+         pid: {}\n\
+         os: {}\n\
+         arch: {}\n\
+         executable: {executable}\n\
+         working_directory: {working_directory}\n\
+         thread: {thread_name}\n\
+         panic_location: {location}\n\
+         panic_message: {message}\n\
+         backtrace:\n{backtrace}",
+        elapsed.as_secs(),
+        elapsed.subsec_nanos(),
+        std::process::id(),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
+    .ok()?;
+    file.sync_all().ok()?;
+    Some(path)
+}
+
+fn write_native_crash_log(
+    context: &crash_handler::CrashContext,
+    application_name: &str,
+    version: &str,
+    git_hash: &str,
+    rust_version: &str,
+) -> Option<PathBuf> {
+    let directory = crash_log_directory();
+    fs::create_dir_all(&directory).ok()?;
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let path = directory.join(format!(
+        "native-crash-{}-{}-{}.log",
+        elapsed.as_secs(),
+        std::process::id(),
+        elapsed.subsec_nanos()
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .ok()?;
+    let executable = std::env::current_exe()
+        .map(|value| value.display().to_string())
+        .unwrap_or_else(|error| format!("<无法获取：{error}>"));
+
+    // 原生崩溃时堆或锁可能已经损坏，因此只记录最小诊断信息，不在崩溃进程内符号化栈。
+    // context 地址可用于确认处理器确实收到了平台崩溃上下文；详细寄存器由系统 dump 负责。
+    writeln!(
+        file,
+        "MKVTool native crash report\n\
+         application: {application_name}\n\
+         version: {version}\n\
+         git: {git_hash}\n\
+         rust: {rust_version}\n\
+         timestamp_unix: {}.{:09}\n\
+         pid: {}\n\
+         os: {}\n\
+         arch: {}\n\
+         executable: {executable}\n\
+         crash_context_address: {:p}\n\
+         message: 捕获到原生异常或致命信号；该崩溃未经过 Rust panic hook。",
+        elapsed.as_secs(),
+        elapsed.subsec_nanos(),
+        std::process::id(),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        context,
+    )
+    .ok()?;
+    file.sync_all().ok()?;
+    Some(path)
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

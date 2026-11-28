@@ -82,6 +82,7 @@ fn main() {
         println!("cargo:rustc-link-lib=advapi32");
         println!("cargo:rustc-link-lib=bcrypt");
         println!("cargo:rustc-link-lib=secur32");
+        println!("cargo:rustc-link-lib=ws2_32");
         println!("cargo:rustc-link-lib=mfplat");
         println!("cargo:rustc-link-lib=strmiids");
         println!("cargo:rustc-link-lib=mfuuid");
