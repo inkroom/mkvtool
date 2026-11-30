@@ -919,9 +919,9 @@ impl FFIFfmpegService {
     /// differences between the VLC-compatible mkvmerge output and the FFI output.
     fn subtitle_statistics(
         edit: &SubtitleEdit,
+        format: &str,
         time_base: ffmpeg_next::Rational,
     ) -> Result<(String, String, String, String), String> {
-        let format = edit.format.as_deref().expect("validated subtitle format");
         let packets = if format == "ass" {
             let events = Self::ass_document_parts(&edit.content)?.1;
             Self::ass_packets(events, time_base)?
@@ -983,10 +983,11 @@ impl FFIFfmpegService {
     fn set_subtitle_statistics(
         metadata: &mut ffmpeg_next::Dictionary<'_>,
         edit: &SubtitleEdit,
+        format: &str,
         time_base: ffmpeg_next::Rational,
         writing_date: &str,
     ) -> Result<(), String> {
-        let (bps, duration, frames, bytes) = Self::subtitle_statistics(edit, time_base)?;
+        let (bps, duration, frames, bytes) = Self::subtitle_statistics(edit, format, time_base)?;
         metadata.set("BPS", &bps);
         metadata.set("DURATION", &duration);
         metadata.set("NUMBER_OF_FRAMES", &frames);
@@ -1056,6 +1057,7 @@ impl FFIFfmpegService {
         Self::set_subtitle_statistics(
             &mut metadata,
             edit,
+            format,
             ffmpeg_next::Rational::new(1, 1_000),
             writing_date,
         )?;
@@ -1995,6 +1997,15 @@ impl FfmpegService for FFIFfmpegService {
                 metadata.set("title", title);
             }
             if let Some(edit) = replacements.get(&stream.index()) {
+                // 前端在格式未改变时会省略 `edit.format`。这里必须使用源轨格式作为有效格式，
+                // 不能让仅修改文本的 Windows FFI 路径把可选字段当成已经补全的字段。
+                let effective_format = edit.format.as_deref().unwrap_or_else(|| {
+                    if source_codec_name == "ass" {
+                        "ass"
+                    } else {
+                        "srt"
+                    }
+                });
                 // 中文：替换字幕后源轨统计值立即失效，必须在写 header 前按新内容重新计算。
                 // English: The original statistics describe the source packets and become invalid as soon
                 // as subtitle text or format is replaced.  Recalculate them before the Matroska
@@ -2002,6 +2013,7 @@ impl FfmpegService for FFIFfmpegService {
                 Self::set_subtitle_statistics(
                     &mut metadata,
                     edit,
+                    effective_format,
                     stream.time_base(),
                     &statistics_writing_date,
                 )?;
@@ -4447,9 +4459,12 @@ mod tests {
             title: Some("新建字幕测试".to_string()),
             new_stream: true,
         };
-        let (bps, _, frames, bytes) =
-            FFIFfmpegService::subtitle_statistics(&edit, ffmpeg_next::Rational::new(1, 1_000))
-                .expect("应能计算字幕统计信息");
+        let (bps, _, frames, bytes) = FFIFfmpegService::subtitle_statistics(
+            &edit,
+            "srt",
+            ffmpeg_next::Rational::new(1, 1_000),
+        )
+        .expect("应能计算字幕统计信息");
         assert_eq!(metadata.get("BPS"), Some(bps.as_str()));
         assert_eq!(metadata.get("NUMBER_OF_FRAMES"), Some(frames.as_str()));
         assert_eq!(metadata.get("NUMBER_OF_BYTES"), Some(bytes.as_str()));
@@ -4478,6 +4493,30 @@ mod tests {
             .map(|(text, _, _)| text)
             .collect::<Vec<_>>();
         assert_eq!(read_text, written_text);
+    }
+
+    #[test]
+    fn calculates_statistics_when_existing_edit_omits_unchanged_format() {
+        let edit = SubtitleEdit {
+            stream_index: 2,
+            content: "1\n00:00:01,000 --> 00:00:02,000\n修改后的字幕\n\n".to_string(),
+            // GUI 对原有字幕只修改文本时不会重复提交未变化的格式。
+            format: None,
+            language: None,
+            title: None,
+            new_stream: false,
+        };
+
+        let (_, duration, frames, bytes) = FFIFfmpegService::subtitle_statistics(
+            &edit,
+            "srt",
+            ffmpeg_next::Rational::new(1, 1_000),
+        )
+        .expect("省略未变化格式的字幕编辑也应能计算统计信息");
+
+        assert_eq!(duration, "00:00:01.000000000");
+        assert_eq!(frames, "1");
+        assert_ne!(bytes, "0");
     }
 
     #[test]
