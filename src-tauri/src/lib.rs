@@ -2177,6 +2177,7 @@ impl FfmpegService for FFIFfmpegService {
         let mut generated_subtitle_packets = generated_subtitle_packets.into_iter().peekable();
         let mut generated_dts = HashMap::new();
         let mut streams_without_dts = HashSet::new();
+        let mut last_input_dts = HashMap::new();
         for (stream, packet) in input.packets() {
             let index = stream.index();
             let Some(&output_index) = output_indices.get(&index) else {
@@ -2188,17 +2189,19 @@ impl FfmpegService for FFIFfmpegService {
                 continue;
             }
             let mut packet = normalize_media_packet(packet, stream.parameters().medium())?;
-            if packet.dts().is_none()
-                && stream.parameters().medium() != ffmpeg_next::media::Type::Subtitle
+            let medium = stream.parameters().medium();
+            if (packet.dts().is_none() || medium == ffmpeg_next::media::Type::Video)
+                && medium != ffmpeg_next::media::Type::Subtitle
             {
                 streams_without_dts.insert(index);
             }
             if streams_without_dts.contains(&index) {
-                // 中文：部分压缩 Matroska 轨没有 DTS；为交织写入生成单调 DTS，并保证
-                // PTS 不早于 DTS，避免输出被识别但播放时黑屏无声。
-                // English: Some compressed Matroska tracks in the regression fixtures have no DTS. The
-                // output muxer needs monotonically increasing DTS for interleaving; synthesize it
-                // while keeping PTS at or after DTS to avoid an unplayable black/silent result.
+                // 中文：Matroska 视频包可能没有 DTS，也可能把按展示顺序排列的时间戳作为
+                // DTS 返回（本用例出现 292 -> 250）。按解码读取顺序统一生成单调 DTS，
+                // 避免局部修正产生重复 PTS、异常帧率，或让 muxer 直接返回 EINVAL。
+                // English: Matroska video packets can have no DTS or presentation-ordered timestamps
+                // masquerading as DTS. Synthesize the decode timeline consistently instead of only
+                // patching individual regressions, which can create duplicate PTS and a bogus frame rate.
                 let next_dts = generated_dts.entry(index).or_insert_with(|| {
                     packet
                         .pts()
@@ -2206,10 +2209,32 @@ impl FfmpegService for FFIFfmpegService {
                         .saturating_sub(packet.duration().max(1).saturating_mul(2))
                 });
                 packet.set_dts(Some(*next_dts));
-                if packet.pts().unwrap_or_default() < *next_dts {
+                if medium != ffmpeg_next::media::Type::Video
+                    && packet.pts().unwrap_or_default() < *next_dts
+                {
                     packet.set_pts(Some(*next_dts));
                 }
                 *next_dts = next_dts.saturating_add(packet.duration().max(1));
+            }
+            if !streams_without_dts.contains(&index) {
+                let Some(dts) = packet.dts() else {
+                    continue;
+                };
+                let previous_dts = last_input_dts.entry(index).or_insert(i64::MIN);
+                if dts <= *previous_dts {
+                    // 部分 MKV 的 Cluster/Block 顺序会让输入迭代器返回回退的 DTS。ffmpeg CLI
+                    // 在 stream copy 时会修正它，但直接调用 av_interleaved_write_frame 会返回
+                    // EINVAL。只移动异常包，并让 PTS 同步移动，保留 B 帧的 PTS-DTS 偏移。
+                    let corrected_dts = previous_dts.saturating_add(1);
+                    let correction = corrected_dts.saturating_sub(dts);
+                    packet.set_dts(Some(corrected_dts));
+                    if let Some(pts) = packet.pts() {
+                        packet.set_pts(Some(pts.saturating_add(correction)));
+                    }
+                    *previous_dts = corrected_dts;
+                } else {
+                    *previous_dts = dts;
+                }
             }
             let packet_timestamp = packet
                 .dts()
